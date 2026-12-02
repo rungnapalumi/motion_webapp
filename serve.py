@@ -13,9 +13,9 @@ from urllib.parse import urlparse
 PORT = int(os.environ.get("PORT", "8502"))
 DEFAULT_QUOTA = 200
 # Per-username overrides; everyone else keeps DEFAULT_QUOTA.
-ACCOUNT_QUOTAS = {}
+ACCOUNT_QUOTAS = {"TTB": 635}
 ACCOUNTS = {f"aipeoplereader{i:02d}": f"partner{i:02d}" for i in range(1, 11)}
-ACCOUNTS.update({"Alisa": "Founder", "Rungnapa": "Co Founder", "The Mall": "Pilot Group 2026", "KSDMP": "KSDMP"})
+ACCOUNTS.update({"Alisa": "Founder", "Rungnapa": "Co Founder", "The Mall": "Pilot Group 2026", "KSDMP": "KSDMP", "TTB": "TTBaipeoplereader"})
 S3_KEY = os.environ.get("MOTION_WEBAPP_S3_KEY", "motion_webapp/quotas.json").strip()
 STORE_LOCK = threading.Lock()
 
