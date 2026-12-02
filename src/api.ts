@@ -534,6 +534,8 @@ export async function createJobViaS3(params: CreateJobViaS3Params): Promise<JobC
   enqueueFd.append("languages", languages);
   enqueueFd.append("filename", video.name || "input.mp4");
   enqueueFd.append("include_dots", includeDots ? "true" : "false");
+  // Tells the API this job charged a motion_webapp credit, so a rejected clip is refunded.
+  enqueueFd.append("quota_source", "motion_webapp");
 
   const enqueueRes = await fetch(`${API_BASE}/v1/jobs/from-s3`, {
     method: "POST",

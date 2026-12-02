@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
+import re
 import secrets
 import threading
+import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
@@ -18,6 +21,14 @@ ACCOUNTS = {f"aipeoplereader{i:02d}": f"partner{i:02d}" for i in range(1, 11)}
 ACCOUNTS.update({"Alisa": "Founder", "Rungnapa": "Co Founder", "The Mall": "Pilot Group 2026", "KSDMP": "KSDMP", "TTB": "TTBaipeoplereader"})
 S3_KEY = os.environ.get("MOTION_WEBAPP_S3_KEY", "motion_webapp/quotas.json").strip()
 STORE_LOCK = threading.Lock()
+
+# Refunds: when the report worker rejects a clip (too short, full body not visible, ...)
+# it calls POST /api/refund with this shared secret so the partner gets the credit back.
+REFUND_SECRET_ENV = "MOTION_WEBAPP_REFUND_SECRET"
+REFUND_HEADER = "X-Refund-Secret"
+GROUP_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+CHARGE_RETENTION_SEC = 90 * 24 * 3600  # keep charge records long enough to refund/audit
+PENDING_REFUND_RETENTION_SEC = 3 * 24 * 3600  # refund that arrived before its charge
 
 
 def account_quota(username: str) -> int:
@@ -139,6 +150,8 @@ def default_state() -> dict:
             for name, password in ACCOUNTS.items()
         },
         "sessions": {},
+        "charges": {},
+        "pending_refunds": {},
     }
 
 
@@ -146,6 +159,11 @@ def normalize_state(data: dict | None) -> dict:
     state = default_state() if not isinstance(data, dict) else data
     users = state.setdefault("users", {})
     state.setdefault("sessions", {})
+    if not isinstance(state.get("charges"), dict):
+        state["charges"] = {}
+    if not isinstance(state.get("pending_refunds"), dict):
+        state["pending_refunds"] = {}
+    prune_refund_records(state)
     for name, password in ACCOUNTS.items():
         quota = account_quota(name)
         current = users.get(name)
@@ -201,6 +219,83 @@ def public_user(username: str, remaining: int) -> dict:
     }
 
 
+def prune_refund_records(state: dict, now: float | None = None) -> None:
+    """Drop charge / pending-refund records older than their retention window."""
+    now = time.time() if now is None else now
+    charges = state.get("charges")
+    if isinstance(charges, dict):
+        for gid in [
+            g
+            for g, rec in charges.items()
+            if not isinstance(rec, dict) or now - float(rec.get("at") or 0) > CHARGE_RETENTION_SEC
+        ]:
+            charges.pop(gid, None)
+    pending = state.get("pending_refunds")
+    if isinstance(pending, dict):
+        for gid in [
+            g
+            for g, rec in pending.items()
+            if not isinstance(rec, dict) or now - float(rec.get("at") or 0) > PENDING_REFUND_RETENTION_SEC
+        ]:
+            pending.pop(gid, None)
+
+
+def clean_group_id(value: object) -> str:
+    gid = str(value or "").strip()
+    return gid if GROUP_ID_RE.match(gid) else ""
+
+
+def consume_credit(state: dict, username: str, group_id: str = "", now: float | None = None) -> tuple[int, dict]:
+    """Charge one upload. Returns (http_status, payload).
+
+    With a ``group_id`` the charge is recorded so a later rejection can refund it:
+    * the same group_id is never charged twice (retries are idempotent);
+    * if the worker already rejected this group_id (refund arrived first) the credit
+      is not taken at all.
+    """
+    now = time.time() if now is None else now
+    user = state["users"][username]
+    charges = state.setdefault("charges", {})
+    pending = state.setdefault("pending_refunds", {})
+    if group_id and group_id in charges:
+        return 200, public_user(username, int(user["remaining"]))
+    if group_id and group_id in pending:
+        pending.pop(group_id, None)
+        charges[group_id] = {"username": username, "at": now, "refunded": True, "refunded_at": now}
+        return 200, public_user(username, int(user["remaining"]))
+    remaining = int(user["remaining"])
+    if remaining <= 0:
+        return 403, {"ok": False, "error": "No video uploads remaining.", **public_user(username, 0)}
+    user["remaining"] = remaining - 1
+    if group_id:
+        charges[group_id] = {"username": username, "at": now, "refunded": False}
+    return 200, public_user(username, int(user["remaining"]))
+
+
+def refund_credit(state: dict, group_id: str, now: float | None = None) -> tuple[int, dict]:
+    """Give back the credit charged for ``group_id`` (at most once, never above the quota)."""
+    now = time.time() if now is None else now
+    charges = state.setdefault("charges", {})
+    pending = state.setdefault("pending_refunds", {})
+    rec = charges.get(group_id)
+    if not isinstance(rec, dict):
+        # Worker rejected before the browser called /api/consume: remember it so the
+        # charge is skipped when it arrives.
+        pending.setdefault(group_id, {"at": now})
+        return 200, {"ok": True, "status": "pending", "group_id": group_id}
+    if rec.get("refunded"):
+        return 200, {"ok": True, "status": "already_refunded", "group_id": group_id}
+    username = str(rec.get("username") or "")
+    user = state["users"].get(username)
+    if not user:
+        return 404, {"ok": False, "error": "Unknown account for this upload.", "group_id": group_id}
+    quota = account_quota(username)
+    user["remaining"] = min(quota, int(user["remaining"]) + 1)
+    rec["refunded"] = True
+    rec["refunded_at"] = now
+    return 200, {"ok": True, "status": "refunded", "group_id": group_id, **public_user(username, int(user["remaining"]))}
+
+
 class SpaHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(DIST), **kwargs)
@@ -231,6 +326,9 @@ class SpaHandler(SimpleHTTPRequestHandler):
             return
         if path == "/api/consume":
             self._api_consume()
+            return
+        if path == "/api/refund":
+            self._api_refund()
             return
         self._json(404, {"ok": False, "error": "Not found"})
 
@@ -315,6 +413,12 @@ class SpaHandler(SimpleHTTPRequestHandler):
         if not token:
             self._json(401, {"ok": False, "error": "Please log in."})
             return
+        body = self._read_json()
+        raw_gid = str(body.get("group_id") or "").strip()
+        group_id = clean_group_id(raw_gid)
+        if raw_gid and not group_id:
+            self._json(400, {"ok": False, "error": "Invalid group_id."})
+            return
         with STORE_LOCK:
             state = load_state()
             username = state["sessions"].get(token)
@@ -322,21 +426,37 @@ class SpaHandler(SimpleHTTPRequestHandler):
             if not username or not user:
                 self._json(401, {"ok": False, "error": "Please log in."})
                 return
-            remaining = int(user["remaining"])
-            if remaining <= 0:
-                self._json(
-                    403,
-                    {
-                        "ok": False,
-                        "error": "No video uploads remaining.",
-                        **public_user(username, 0),
-                    },
-                )
-                return
-            user["remaining"] = remaining - 1
-            save_state(state)
-            leftover = int(user["remaining"])
-        self._json(200, public_user(username, leftover))
+            status, payload = consume_credit(state, username, group_id)
+            if status == 200:
+                save_state(state)
+        self._json(status, payload)
+
+    def _refund_secret_ok(self) -> bool | None:
+        """None = refunds not configured, False = wrong secret, True = ok."""
+        expected = os.environ.get(REFUND_SECRET_ENV, "").strip()
+        if not expected:
+            return None
+        given = (self.headers.get(REFUND_HEADER) or "").strip()
+        return hmac.compare_digest(given.encode("utf-8"), expected.encode("utf-8"))
+
+    def _api_refund(self) -> None:
+        ok = self._refund_secret_ok()
+        if ok is None:
+            self._json(503, {"ok": False, "error": "Refunds are not configured."})
+            return
+        if not ok:
+            self._json(401, {"ok": False, "error": "Unauthorized."})
+            return
+        group_id = clean_group_id(self._read_json().get("group_id"))
+        if not group_id:
+            self._json(400, {"ok": False, "error": "group_id is required."})
+            return
+        with STORE_LOCK:
+            state = load_state()
+            status, payload = refund_credit(state, group_id)
+            if status == 200:
+                save_state(state)
+        self._json(status, payload)
 
 
 def main() -> None:

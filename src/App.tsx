@@ -631,7 +631,7 @@ export default function App() {
       };
 
       try {
-        setAuth(await consumeUpload());
+        setAuth(await consumeUpload(created.group_id));
       } catch {
         /* job is already queued; remaining will refresh on next login */
       }

@@ -73,11 +73,12 @@ export async function fetchSession(): Promise<AuthUser | null> {
   };
 }
 
-export async function consumeUpload(): Promise<AuthUser> {
+/** Charge one upload. Pass the job's group_id so a rejected clip can be refunded later. */
+export async function consumeUpload(groupId?: string): Promise<AuthUser> {
   const res = await fetch("/api/consume", {
     method: "POST",
     headers: { ...authHeaders(), "Content-Type": "application/json" },
-    body: "{}",
+    body: JSON.stringify(groupId ? { group_id: groupId } : {}),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(typeof data.error === "string" ? data.error : `HTTP ${res.status}`);
